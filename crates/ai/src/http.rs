@@ -904,14 +904,30 @@ mod tests {
         std::fs::write(pem_file.path(), cert_pem.as_bytes()).unwrap();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let url = format!("https://localhost:{port}/v1/models");
-        let server = std::thread::spawn(move || {
-            let (socket, _) = listener.accept().unwrap();
-            socket.set_nonblocking(false).unwrap();
+        let child_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let child_finished_srv = Arc::clone(&child_finished);
+        let server = std::thread::spawn(move || -> Result<(), String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if child_finished_srv.load(std::sync::atomic::Ordering::Acquire) || Instant::now() >= deadline {
+                            return Err("child exited or timed out before connecting to test TLS server".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => return Err(format!("test TLS server accept failed: {err}")),
+                }
+            };
+            socket.set_nonblocking(false).map_err(|err| format!("set_nonblocking failed: {err}"))?;
             let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
             let _ = socket.set_write_timeout(Some(Duration::from_secs(3)));
-            let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(server_cfg).unwrap(), socket);
+            let server_conn = rustls::ServerConnection::new(server_cfg).map_err(|err| format!("server TLS init failed: {err}"))?;
+            let mut tls = rustls::StreamOwned::new(server_conn, socket);
             let mut reader = BufReader::new(&mut tls);
             let mut line = String::new();
             while reader.read_line(&mut line).unwrap_or(0) > 0 {
@@ -924,16 +940,21 @@ mod tests {
             let _ = write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             tls.conn.send_close_notify();
             let _ = tls.flush();
+            Ok(())
         });
 
         let exe = std::env::current_exe().unwrap();
-        let out = std::process::Command::new(exe)
-            .args(["--exact", "http::tests::platform_trust_store_accepts_ca_from_ssl_cert_file_on_linux", "--nocapture"])
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--exact", "http::tests::platform_trust_store_accepts_ca_from_ssl_cert_file_on_linux", "--nocapture"])
             .env("CRAFT_ANYTHING_TEST_TLS_URL", &url)
-            .env("SSL_CERT_FILE", pem_file.path())
-            .output()
-            .unwrap();
-        server.join().unwrap();
+            .env("SSL_CERT_FILE", pem_file.path());
+        for var in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            cmd.env_remove(var);
+        }
+        let out = cmd.output().unwrap();
+        child_finished.store(true, std::sync::atomic::Ordering::Release);
+        let server_res = server.join().unwrap();
         assert!(out.status.success(), "child failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        server_res.unwrap();
     }
 }
